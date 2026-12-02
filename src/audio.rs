@@ -8,6 +8,7 @@ pub const PLAYBACK_ENDPOINT: u8 = 1;
 pub const PLAYBACK_PACKET_BYTES: usize = 392;
 pub const CHANNEL_FRAME_BYTES: usize = 8;
 pub const HAPTIC_REPORT_PERIOD_US: u64 = 10_667;
+pub const HAPTIC_SAMPLE_RATE: f32 = 3_000.0;
 
 // AudioControl and four-channel AudioStreaming, followed by HID in the configuration.
 pub const DESCRIPTORS: &[u8] = &[
@@ -62,12 +63,13 @@ impl Controls {
 
 const REPORT_FRAMES: usize = 512;
 const DECIMATION: usize = 16;
+pub const HAPTIC_SAMPLES: usize = REPORT_FRAMES / DECIMATION;
 const OPUS_FRAMES: usize = 480;
 pub const OPUS_BYTES: usize = 200;
 const MAX_REPORTS: usize = 6;
 
 pub struct AudioFrame {
-    pub haptics: [u8; REPORT_FRAMES / DECIMATION * 2],
+    pub haptics: [u8; HAPTIC_SAMPLES * 2],
     pub speaker: [i16; REPORT_FRAMES * 2],
 }
 

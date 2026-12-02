@@ -104,8 +104,10 @@ const Section sections[]{
     }},
     {"Engine", "engine", {
         {"enable_engine_haptics", "Enable engine vibration", "Vibration from engine RPM and throttle input."},
+        {"engine_haptics_simulation", "Simulation", "Models cylinder firing and piston inertia from FH6 telemetry. Uses HD haptics when the controller's PCM output is available."},
+        {"engine_haptics_frequency_scale", "Simulation frequency scale (%)", "Scales all simulated frequencies together. 75% makes the vibration frequencies a quarter lower.", 100, 0, 40},
         {"engine_haptics_intensity", "Engine intensity", "Strength of the engine vibration.", 2, 2},
-        {"engine_haptics_max_hz", "Engine frequency (Hz)", "Frequency at maximum RPM over Bluetooth. The engine starts at 18 Hz.", 120, 0, 24},
+        {"engine_haptics_max_hz", "Engine frequency (Hz)", "Frequency at maximum RPM over Bluetooth with Simulation off. The engine starts at 18 Hz.", 120, 0, 24},
     }},
     {"High RPM", "redline", {
         {"enable_grip_redline_haptics", "Enable high-RPM vibration", "Adds a short repeating pulse from 88% of maximum engine RPM."},
@@ -114,16 +116,19 @@ const Section sections[]{
     }},
     {"Road and water", "road", {
         {"enable_road_haptics", "Enable road vibration", "Vibration from road texture and water under the wheels."},
+        {"road_haptics_simulation", "Surface simulation", "Uses each wheel's surface rumble, puddles, rumble strips and suspension movement from FH6."},
         {"road_haptics_intensity", "Road intensity", "Strength of the vibration from road texture and water.", 2, 2},
-        {"road_haptics_max_hz", "Road frequency (Hz)", "Maximum frequency over Bluetooth. The vibration starts at 35 Hz and rises with speed.", 120, 0, 40},
+        {"road_haptics_max_hz", "Road frequency (Hz)", "Sets the upper edge of the road texture band for HD haptics.", 120, 0, 40},
     }},
     {"Tyre slip", "slip", {
         {"enable_slip_haptics", "Enable tyre-slip vibration", "Vibration when the tyres lose grip."},
+        {"tire_simulation", "Tire simulation", "Uses per-wheel slip, rotation, braking and driven axle to model loss and recovery of grip."},
         {"slip_haptics_intensity", "Tyre-slip intensity", "Strength of vibration from tyre slip.", 2, 2},
         {"slip_haptics_hz", "Tyre-slip frequency (Hz)", "Frequency of tyre-slip vibration over Bluetooth.", 120, 0, 24},
     }},
     {"Gear changes", "gear_shift", {
         {"enable_grip_gear_shift_haptics", "Enable gear-change pulse", "Plays a short pulse in the grips when the gear changes."},
+        {"transmission_simulation", "Transmission simulation", "Models torque interruption, re-engagement and sudden throttle lift from FH6 telemetry."},
         {"gear_shift_haptics_intensity", "Gear-change intensity", "Strength of the short pulse.", 2, 2},
         {"gear_shift_haptics_hz", "Gear-change frequency (Hz)", "Frequency within each gear-change pulse over Bluetooth.", 120, 0, 24},
     }},
@@ -555,8 +560,10 @@ QWidget *ForzaPage::effectEditor(const QString &key, const QString &label, doubl
             spin->setValue(saved().toDouble());
         }
     });
-    auto *range = dashboard::label(QStringLiteral("%1–%2 Hz").arg(minimum).arg(maximum), "muted");
-    range->setObjectName("forzaFrequencyRange");
+    const bool percent = label.endsWith("(%)");
+    const auto rangeText = QStringLiteral("%1–%2 %3").arg(minimum).arg(maximum).arg(percent ? "%" : "Hz");
+    auto *range = dashboard::label(rangeText, "muted");
+    range->setObjectName(percent ? "forzaPercentRange" : "forzaFrequencyRange");
     layout->addWidget(range);
     layout->addWidget(spin);
     control->setFocusProxy(spin);

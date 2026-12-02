@@ -6,6 +6,7 @@ mod hiding;
 mod persona;
 mod report;
 mod sony_descriptors;
+mod usb_haptics;
 mod usbip;
 mod usbip_audio;
 #[cfg(target_os = "linux")]
@@ -104,9 +105,10 @@ impl Backend {
                 let enabled = request["enabled"].as_bool().ok_or("Missing Forza toggle")?;
                 let network: forza::Network = serde_json::from_value(request["network"].clone())
                     .map_err(|error| format!("Forza settings: {error}"))?;
-                let profile = serde_json::from_value(request["profile"].clone())
+                let profile: forza::Profile = serde_json::from_value(request["profile"].clone())
                     .map_err(|error| format!("Forza profile: {error}"))?;
                 network.validate()?;
+                profile.road_tuning.validate()?;
                 if enabled {
                     let (_, device) = self.active.as_ref().ok_or("Open a controller first")?;
                     device.set_forza(Some((network, profile)))?;
@@ -122,8 +124,9 @@ impl Backend {
                     .ok_or("Connect a controller to test the effect")?;
                 let effect =
                     serde_json::from_value(request["effect"].clone()).map_err(|e| e.to_string())?;
-                let profile =
-                    serde_json::from_value(request["profile"].clone()).map_err(|e| e.to_string())?;
+                let profile: forza::Profile = serde_json::from_value(request["profile"].clone())
+                    .map_err(|e| e.to_string())?;
+                profile.road_tuning.validate()?;
                 device.preview_forza(effect, profile)?;
                 Ok(json!(null))
             }

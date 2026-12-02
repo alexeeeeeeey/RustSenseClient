@@ -2,6 +2,7 @@
 use crate::audio::{speaker_encoder, AudioFrame, GameAudio, HAPTIC_REPORT_PERIOD_US};
 use crate::forza;
 use crate::report::{self, Input, Output, Settings};
+use crate::usb_haptics::UsbHaptics;
 use hidapi::{BusType, HidApi};
 use serde::Serialize;
 use std::ffi::CString;
@@ -76,10 +77,40 @@ pub struct Controller {
 
 const HAPTIC_REPORT_PERIOD: Duration = Duration::from_micros(HAPTIC_REPORT_PERIOD_US);
 const GAME_AUDIO_IDLE: Duration = Duration::from_millis(100);
+const PCM_RETRY: Duration = Duration::from_secs(3);
+const MIX_TAIL: Duration = Duration::from_secs(2);
+
+fn next_pcm_deadline(due: Instant, now: Instant, bluetooth: bool) -> Instant {
+    let next = due + HAPTIC_REPORT_PERIOD;
+    if bluetooth {
+        // Let one report catch up immediately after a stall without replaying a backlog.
+        next.max(now)
+    } else if next > now {
+        next
+    } else {
+        now + HAPTIC_REPORT_PERIOD
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn bluetooth_pcm_recovers_from_a_missed_deadline_without_an_extra_wait() {
+    let due = Instant::now();
+    let now = due + Duration::from_millis(32);
+    let catch_up = next_pcm_deadline(due, now, true);
+    assert_eq!(catch_up, now);
+    assert_eq!(
+        next_pcm_deadline(catch_up, now, true),
+        now + HAPTIC_REPORT_PERIOD
+    );
+    assert_eq!(
+        next_pcm_deadline(due, due + Duration::from_millis(3), true),
+        due + HAPTIC_REPORT_PERIOD
+    );
+}
 
 struct GamePlayback {
     packet: u8,
-    due: Instant,
     last_signal: Instant,
     speaker: Option<opus::Encoder>,
 }
@@ -103,7 +134,6 @@ impl GamePlayback {
         };
         Ok(Self {
             packet: 1,
-            due: now,
             last_signal: now,
             speaker,
         })
@@ -131,19 +161,8 @@ fn send_game_audio(
     send: &impl Fn(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
     let now = Instant::now();
-    if !audio.active() && feedback.is_none() {
-        if let Some(mut stream) = playback.take() {
-            stream.send(&AudioFrame::default(), send)?;
-        }
-        return Ok(());
-    }
-    if playback.as_ref().is_some_and(|stream| now < stream.due) {
-        return Ok(());
-    }
     let mut frame = audio.pop().unwrap_or_default();
-    if let Some(feedback) = feedback {
-        haptic_renderer.render(feedback, &mut frame);
-    }
+    haptic_renderer.mix(feedback, &mut frame);
     let speaker_signal = frame.speaker.iter().any(|sample| *sample != 0);
     let has_signal = speaker_signal || frame.haptics.iter().any(|sample| *sample != 0);
     if playback.is_none() && !has_signal {
@@ -167,7 +186,6 @@ fn send_game_audio(
         *playback = None;
     } else {
         stream.packet = stream.packet.wrapping_add(1);
-        stream.due = (stream.due + HAPTIC_REPORT_PERIOD).max(now);
     }
     Ok(())
 }
@@ -219,6 +237,10 @@ impl Controller {
                 };
                 let mut haptics = None;
                 let mut game_playback: Option<GamePlayback> = None;
+                let mut usb_pcm = None::<UsbHaptics>;
+                let mut pcm_due = Instant::now();
+                let mut retry_pcm_at = pcm_due;
+                let mut tail_until = pcm_due;
                 let mut forza: Option<forza::Receiver> = None;
                 let mut forza_preview: Option<forza::Preview> = None;
                 let mut haptic_renderer = forza::HapticRenderer::default();
@@ -318,20 +340,34 @@ impl Controller {
                         forza_preview = None;
                     }
                     let feedback = preview.or(feedback);
-                    let next_output = feedback.map(|data| data.output(info.bluetooth));
+                    let now = Instant::now();
+                    if feedback.is_some() {
+                        tail_until = now + MIX_TAIL;
+                        if !info.bluetooth && usb_pcm.is_none() && now >= retry_pcm_at {
+                            match UsbHaptics::open(&info.path) {
+                                Ok(stream) => usb_pcm = Some(stream),
+                                Err(_) => {
+                                    retry_pcm_at = now + PCM_RETRY;
+                                }
+                            }
+                        }
+                    }
+                    let bt_pcm = info.bluetooth && now >= retry_pcm_at;
+                    let native = bt_pcm || usb_pcm.is_some();
+                    let next_output = feedback.map(|data| data.output(native));
                     if next_output != forza_output {
                         let mut output = match next_output {
-                            Some(mut output) => {
-                                if info.bluetooth && forza_output.is_none() {
-                                    output[0] |= 0x03;
-                                }
-                                output
+                            Some(output) => output,
+                            None => {
+                                let motors = forza_output
+                                    .filter(|previous| previous[0] & 0x03 != 0)
+                                    .map(|_| (0, 0));
+                                report::trigger_output(
+                                    settings.left_trigger,
+                                    settings.right_trigger,
+                                    motors,
+                                )
                             }
-                            None => report::trigger_output(
-                                settings.left_trigger,
-                                settings.right_trigger,
-                                Some((0, 0)),
-                            ),
                         };
                         if let Some(previous) = forza_output {
                             let restore = previous[1] & !output[1];
@@ -368,25 +404,47 @@ impl Controller {
                             snapshot.lock().unwrap().error = result.err();
                         }
                     }
-                    if haptics.is_none() && info.bluetooth {
-                        if let Err(error) = send_game_audio(
-                            &audio,
-                            feedback,
-                            &mut haptic_renderer,
-                            &mut game_playback,
-                            &send_bytes,
-                        ) {
+                    let now = Instant::now();
+                    let mixing =
+                        now < tail_until || (bt_pcm && (audio.active() || game_playback.is_some()));
+                    if haptics.is_none() && mixing && now >= pcm_due {
+                        let played = if bt_pcm {
+                            send_game_audio(
+                                &audio,
+                                feedback,
+                                &mut haptic_renderer,
+                                &mut game_playback,
+                                &send_bytes,
+                            )
+                        } else {
+                            let mix = haptic_renderer.mix(feedback, &mut AudioFrame::default());
+                            if let Some(stream) = &mut usb_pcm {
+                                stream.push(&mix)
+                            } else {
+                                Ok(())
+                            }
+                        };
+                        if let Err(error) = played {
+                            usb_pcm = None;
                             game_playback = None;
+                            retry_pcm_at = now + PCM_RETRY;
                             snapshot.lock().unwrap().error = Some(error);
                         }
+                        pcm_due = next_pcm_deadline(pcm_due, now, bt_pcm);
+                    } else if !mixing && haptics.is_none() {
+                        usb_pcm = None;
+                        pcm_due = now;
                     }
                     let due = haptics
                         .map(|(_, due)| due)
-                        .or_else(|| game_playback.as_ref().map(|stream| stream.due));
+                        .or_else(|| mixing.then_some(pcm_due));
                     let read_timeout = due.map_or(4, |due| {
-                        due.saturating_duration_since(Instant::now())
-                            .as_millis()
-                            .clamp(1, 4) as i32
+                        let remaining = due.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            0
+                        } else {
+                            remaining.as_millis().clamp(1, 4) as i32
+                        }
                     });
                     match device.read_timeout(&mut buffer, read_timeout) {
                         Ok(count) => {

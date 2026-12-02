@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod dynamics;
 mod effects;
+mod engine;
 mod profile;
+mod road;
 
+use dynamics::DynamicsInput;
 use effects::Effects;
 pub use effects::{Feedback, HapticRenderer};
+use engine::EngineInput;
 pub use profile::Profile;
+use road::RoadInput;
 use serde::{Deserialize, Serialize};
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -79,8 +85,6 @@ impl Receiver {
                 {
                     current.network = network;
                     current.profile = profile;
-                    current.effects = Effects::default();
-                    current.last = None;
                 } else {
                     *slot = Some(Self::bind(network, profile)?);
                 }
@@ -100,7 +104,7 @@ impl Receiver {
                         continue;
                     };
                     if let Some(data) = driving {
-                        self.effects.update(data, now);
+                        self.effects.update(data, now, self.profile.road_tuning);
                         self.last = Some((now, data));
                     } else if self.last.take().is_some() {
                         self.effects = Effects::default();
@@ -122,18 +126,17 @@ impl Receiver {
         }
         Ok(None)
     }
-
 }
 
 #[derive(Clone, Copy)]
 struct Driving {
+    engine: EngineInput,
     rpm: f32,
     speed: f32,
-    road: [f32; 2],
-    gas: f32,
+    road: RoadInput,
     gear: u8,
-    water: f32,
     slip: f32,
+    dynamics: DynamicsInput,
 }
 
 #[derive(Clone, Copy, PartialEq, Deserialize)]
@@ -180,7 +183,9 @@ impl Preview {
         };
         let mut initial = preview.sample(0.0);
         initial.gear = 1;
-        preview.effects.update(initial, now);
+        preview
+            .effects
+            .update(initial, now, preview.profile.road_tuning);
         preview
     }
 
@@ -197,14 +202,56 @@ impl Preview {
         } else {
             2 + (progress * 3.0) as u8
         };
+        let strips = [progress > 0.2 && progress < 0.5, false, false, false];
+        let puddles = [false, progress > 0.55 && progress < 0.85, false, false];
+        let travel = |start: f32| {
+            let position = (progress - start) / 0.015;
+            0.055 * (1.0 - (position - 1.0).abs()).max(0.0)
+        };
+        let suspension = matches!(self.effect, PreviewEffect::Road | PreviewEffect::Grips)
+            .then(|| [travel(0.23), travel(0.63), 0.0, 0.0]);
+        let mut dynamics = DynamicsInput::default();
+        let mut torque = 0.0;
+        if matches!(self.effect, PreviewEffect::Slip | PreviewEffect::Grips) {
+            let slip = if progress < 0.66 {
+                (progress * 5.0).min(1.7)
+            } else {
+                0.0
+            };
+            dynamics.drivetrain = Some(1);
+            dynamics.slip_angle = [0.0, 0.0, slip, slip * 0.64];
+            dynamics.combined = dynamics.slip_angle;
+            dynamics.wheel_speed = [61.0, 61.0, 80.0, 75.0];
+        }
+        if matches!(self.effect, PreviewEffect::GearShift | PreviewEffect::Grips) {
+            let shift = (progress * 3.0).fract();
+            torque = if shift < 0.17 && progress > 0.17 {
+                10.0
+            } else {
+                440.0
+            };
+            dynamics.clutch = if torque < 100.0 { 0.9 } else { 0.0 };
+        }
         Driving {
+            engine: EngineInput {
+                rpm: rpm * 8_000.0,
+                cylinders: 4,
+                torque,
+                throttle: 0.8,
+            },
             rpm,
             speed: 20.0,
-            road: [0.85, 0.65],
-            gas: 0.8,
+            road: RoadInput {
+                timestamp_ms: (progress * 1600.0) as u32,
+                rumble: [0.75, 0.45, 0.55, 0.35],
+                strips,
+                puddles,
+                travel: suspension,
+                compression: None,
+            },
             gear,
-            water: 0.15,
             slip: 0.9,
+            dynamics,
         }
     }
 
@@ -214,12 +261,12 @@ impl Preview {
             return None;
         }
         let data = self.sample(elapsed / 1.6);
-        self.effects.update(data, now);
+        self.effects.update(data, now, self.profile.road_tuning);
         Some(self.effects.feedback(data, &self.profile, now))
     }
 }
 
-// Horizon's Dash layout starts at byte 244. The Sled fields start at byte 0.
+// FH6 inserts 12 bytes after NumCylinders. PositionX starts at byte 244.
 fn decode(packet: &[u8; PACKET_BYTES + 1]) -> Result<Option<Driving>, ()> {
     let read = |offset| {
         let value = f32::from_le_bytes(packet[offset..offset + 4].try_into().unwrap());
@@ -244,21 +291,45 @@ fn decode(packet: &[u8; PACKET_BYTES + 1]) -> Result<Option<Driving>, ()> {
         _ => return Err(()),
     }
     let speed = read(256)?.clamp(0.0, 150.0);
-    let [fl, fr, rl, rr] = wheels(148)?.map(f32::abs);
-    let road = [fl.max(rl), fr.max(rr)].map(|level| level.min(1.0) * (speed / 8.0).clamp(0.0, 1.0));
-    let water = [132, 136, 140, 144]
-        .into_iter()
-        .filter(|&offset| word(offset) != 0)
-        .count() as f32
-        / 4.0;
+    let wheel_flags = |offset| std::array::from_fn(|wheel| word(offset + wheel * 4) != 0);
+    let rpm = read(16)?;
+    let combined = wheels(180)?;
+    let pedal = |offset: usize| f32::from(packet[offset]) / 255.0;
+    let drivetrain = word(224);
+    let cylinders = match word(228) {
+        count @ 1..=16 => count as u8,
+        _ => 4,
+    };
     Ok(Some(Driving {
-        rpm: (read(16)? / read(8)?.max(1.0)).clamp(0.0, 1.0),
+        engine: EngineInput {
+            rpm,
+            cylinders,
+            torque: read(264).unwrap_or(0.0),
+            throttle: pedal(315),
+        },
+        rpm: (rpm / read(8)?.max(1.0)).clamp(0.0, 1.0),
         speed,
-        road,
-        gas: f32::from(packet[315]) / 255.0,
+        road: RoadInput {
+            timestamp_ms: word(4),
+            rumble: wheels(148)?,
+            strips: wheel_flags(116),
+            puddles: wheel_flags(132),
+            travel: wheels(196).ok(),
+            compression: wheels(68).ok(),
+        },
         gear: packet[319],
-        water,
-        slip: peak(wheels(180)?),
+        slip: peak(combined),
+        dynamics: DynamicsInput {
+            combined,
+            slip_ratio: wheels(84).unwrap_or_default(),
+            slip_angle: wheels(164).unwrap_or_default(),
+            wheel_speed: wheels(100).unwrap_or_default(),
+            drivetrain: (drivetrain <= 2).then_some(drivetrain),
+            brake: pedal(316).max(pedal(318)),
+            clutch: pedal(317),
+            steer: (f32::from(packet[320] as i8) / 127.0).clamp(-1.0, 1.0),
+            acceleration_z: read(28).unwrap_or_default(),
+        },
     }))
 }
 
@@ -276,11 +347,13 @@ mod tests {
             (180, 1.2),
             (148, 0.8),
             (256, 20.0),
+            (264, 325.0),
         ] {
             packet[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
         packet[315] = 240;
         packet[316] = 200;
+        packet[228] = 6;
         packet
     }
 
@@ -291,7 +364,11 @@ mod tests {
                 udp_port: 0,
                 ..Network::default()
             },
-            Profile::default(),
+            Profile {
+                engine_haptics_simulation: false,
+                road_haptics_simulation: false,
+                ..Profile::default()
+            },
         )
         .unwrap();
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -302,6 +379,12 @@ mod tests {
         assert!(receiver.poll(now).unwrap().is_none());
         sender.send_to(&packet, address).unwrap();
         let feedback = receiver.poll(now).unwrap().unwrap();
+        let engine = receiver.last.unwrap().1.engine;
+        assert_eq!(
+            (engine.rpm, engine.cylinders, engine.torque),
+            (5_000.0, 6, 325.0)
+        );
+        assert_eq!(engine.throttle, 240.0 / 255.0);
         let output = feedback.output(false);
         assert_eq!(output[0], 0x0f);
         assert_eq!(output[10], 0x05);
@@ -311,16 +394,167 @@ mod tests {
         let mut frame = AudioFrame::default();
         HapticRenderer::default().render(feedback, &mut frame);
         assert!(frame.haptics.chunks_exact(2).any(|pair| pair[0] != pair[1]));
-        assert!(receiver
-            .poll(now + Duration::from_millis(250))
+
+        receiver.profile.engine_haptics_simulation = true;
+        let simulation = receiver.poll(now).unwrap().unwrap();
+        let mut simulated = AudioFrame::default();
+        HapticRenderer::default().render(simulation, &mut simulated);
+        assert_ne!(simulated.haptics, frame.haptics);
+        assert!(simulated
+            .haptics
+            .chunks_exact(2)
+            .any(|pair| pair[0] != pair[1]));
+        packet[264..268].copy_from_slice(&0.0_f32.to_le_bytes());
+        sender.send_to(&packet, address).unwrap();
+        let unloaded = receiver
+            .poll(now + Duration::from_millis(100))
             .unwrap()
-            .is_none());
+            .unwrap();
+        assert!(simulation.output(false)[2] > unloaded.output(false)[2]);
+
+        let expired = now + Duration::from_millis(100) + TELEMETRY_TIMEOUT;
+        assert!(receiver.poll(expired).unwrap().is_none());
 
         sender.send_to(&packet, address).unwrap();
-        assert!(receiver.poll(now).unwrap().is_some());
+        assert!(receiver.poll(expired).unwrap().is_some());
         packet[0] = 0;
         sender.send_to(&packet, address).unwrap();
-        assert!(receiver.poll(now).unwrap().is_none());
+        assert!(receiver.poll(expired).unwrap().is_none());
+    }
+
+    #[test]
+    fn engine_simulation_rides_through_a_brief_torque_cut() {
+        let profile = Profile {
+            enable_road_haptics: false,
+            enable_slip_haptics: false,
+            enable_grip_gear_shift_haptics: false,
+            enable_grip_redline_haptics: false,
+            ..Profile::default()
+        };
+        let mut packet = [0; PACKET_BYTES + 1];
+        packet[..PACKET_BYTES].copy_from_slice(&driving_packet());
+        let mut driving = decode(&packet).unwrap().unwrap();
+        driving.speed = 0.0;
+        driving.engine.rpm = 3_000.0;
+        driving.engine.cylinders = 4;
+        let start = Instant::now();
+        let mut effects = Effects::default();
+        let mut strength = |data, millis| {
+            let now = start + Duration::from_millis(millis);
+            effects.update(data, now, profile.road_tuning);
+            let feedback = effects.feedback(data, &profile, now);
+            let mut frame = AudioFrame::default();
+            let mut renderer = HapticRenderer::default();
+            let energy: f32 = (0..10)
+                .flat_map(|_| renderer.mix(Some(feedback), &mut frame))
+                .map(|pair| pair[0].powi(2))
+                .sum();
+            (energy.sqrt(), f32::from(feedback.output(false)[2]))
+        };
+
+        let loaded = strength(driving, 0);
+        driving.engine.torque = 0.0;
+        let brief_cut = strength(driving, 17);
+        let sustained_cut = strength(driving, 500);
+        assert!(brief_cut.0 > 0.85 * loaded.0 && brief_cut.1 > 0.85 * loaded.1);
+        assert!(sustained_cut.0 < 0.75 * loaded.0 && sustained_cut.1 < 0.75 * loaded.1);
+
+        driving.engine.rpm = 0.0;
+        assert_eq!(strength(driving, 517), (0.0, 0.0));
+    }
+
+    #[test]
+    fn held_engine_rpm_keeps_bluetooth_pcm_non_silent() {
+        let profile = Profile {
+            enable_grip_redline_haptics: false,
+            ..Profile::default()
+        };
+        let mut packet = [0; PACKET_BYTES + 1];
+        packet[..PACKET_BYTES].copy_from_slice(&driving_packet());
+        let mut driving = decode(&packet).unwrap().unwrap();
+        driving.speed = 0.0;
+        driving.engine.torque = 0.0;
+        driving.engine.throttle = 0.25;
+        let now = Instant::now();
+        let mut effects = Effects::default();
+        for rpm in [1_000.0, 3_000.0, 6_500.0] {
+            for cylinders in [4, 8, 12] {
+                driving.engine.rpm = rpm;
+                driving.engine.cylinders = cylinders;
+                driving.rpm = rpm / 8_000.0;
+                effects.update(driving, now, profile.road_tuning);
+                let feedback = effects.feedback(driving, &profile, now);
+                let mut renderer = HapticRenderer::default();
+                for block in 0..300 {
+                    let mut frame = AudioFrame::default();
+                    renderer.render(feedback, &mut frame);
+                    assert!(
+                        frame.haptics.iter().any(|&sample| sample != 0),
+                        "silent block {block} at {rpm} RPM with {cylinders} cylinders"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn surface_simulation_preserves_wheel_side_and_decays_transients() {
+        let profile = Profile {
+            road_haptics_simulation: true,
+            enable_engine_haptics: false,
+            enable_grip_redline_haptics: false,
+            enable_grip_gear_shift_haptics: false,
+            enable_slip_haptics: false,
+            ..Profile::default()
+        };
+        let mut receiver = Receiver::bind(
+            Network {
+                udp_port: 0,
+                ..Network::default()
+            },
+            profile,
+        )
+        .unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = receiver.socket.local_addr().unwrap();
+        let start = Instant::now();
+        let mut packet = driving_packet();
+        packet[148..152].fill(0);
+        let mut sample = |packet: &mut [u8; PACKET_BYTES], ms: u32| {
+            packet[4..8].copy_from_slice(&ms.to_le_bytes());
+            sender.send_to(packet, address).unwrap();
+            receiver
+                .poll(start + Duration::from_millis(u64::from(ms)))
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(sample(&mut packet, 0).output(false)[2..4], [0, 0]);
+
+        packet[116] = 1;
+        let strip = sample(&mut packet, 17);
+        let wired = strip.output(false);
+        assert_eq!(wired[2], 0);
+        assert!(wired[3] > 0);
+        let mut frame = AudioFrame::default();
+        HapticRenderer::default().render(strip, &mut frame);
+        assert!(frame.haptics.chunks_exact(2).all(|pair| pair[1] == 0));
+        assert!(frame.haptics.iter().any(|&value| value != 0));
+
+        packet[116] = 0;
+        packet[136] = 1;
+        let splash = sample(&mut packet, 34).output(false);
+        assert_eq!(splash[3], 0);
+        assert!(splash[2] > sample(&mut packet, 154).output(false)[2]);
+
+        packet[136] = 0;
+        packet[204..208].copy_from_slice(&0.06_f32.to_le_bytes());
+        let bump = sample(&mut packet, 171).output(false);
+        assert!(bump[3] > sample(&mut packet, 255).output(false)[3]);
+
+        packet[256..260].fill(0);
+        packet[116] = 1;
+        packet[136] = 1;
+        assert_eq!(sample(&mut packet, 272).output(false)[2..4], [0, 0]);
     }
 
     #[test]
@@ -342,7 +576,10 @@ mod tests {
 
         profile.enable_brake_resistance = false;
         let data = decode(&packet).unwrap().unwrap();
-        assert_eq!(effects.feedback(data, &profile, now).output(false)[21], 0x05);
+        assert_eq!(
+            effects.feedback(data, &profile, now).output(false)[21],
+            0x05
+        );
     }
 
     #[test]
@@ -350,6 +587,7 @@ mod tests {
         let now = Instant::now();
         let profile = Profile {
             enable_engine_haptics: false,
+            engine_haptics_simulation: false,
             engine_haptics_max_hz: 40.0,
             ..Profile::default()
         };
@@ -364,13 +602,15 @@ mod tests {
 
         let profile = Profile {
             engine_haptics_max_hz: 90.0,
+            engine_haptics_simulation: false,
             ..Profile::default()
         };
         let mut brighter_engine = Preview::new(PreviewEffect::Engine, profile, now);
         let mut low_frequency = AudioFrame::default();
         let mut high_frequency = AudioFrame::default();
         HapticRenderer::default().render(feedback, &mut low_frequency);
-        HapticRenderer::default().render(brighter_engine.feedback(at).unwrap(), &mut high_frequency);
+        HapticRenderer::default()
+            .render(brighter_engine.feedback(at).unwrap(), &mut high_frequency);
         assert_ne!(low_frequency.haptics, high_frequency.haptics);
 
         let mut brake = Preview::new(PreviewEffect::Brake, Profile::default(), now);
@@ -382,11 +622,18 @@ mod tests {
     #[test]
     fn road_slip_and_gear_previews_use_their_own_frequency() {
         let now = Instant::now();
-        for effect in [PreviewEffect::Road, PreviewEffect::Slip, PreviewEffect::GearShift] {
+        for effect in [
+            PreviewEffect::Road,
+            PreviewEffect::Slip,
+            PreviewEffect::GearShift,
+        ] {
             let profile = |hz| Profile {
                 road_haptics_max_hz: hz,
+                road_haptics_simulation: false,
                 slip_haptics_hz: hz,
+                tire_simulation: false,
                 gear_shift_haptics_hz: hz,
+                transmission_simulation: false,
                 ..Profile::default()
             };
             let mut low = Preview::new(effect, profile(45.0), now);
@@ -408,7 +655,7 @@ mod tests {
         let high_rpm = decode(&packet).unwrap().unwrap();
         let now = Instant::now();
         let mut effects = Effects::default();
-        effects.update(high_rpm, now);
+        effects.update(high_rpm, now, profile.road_tuning);
         let accented = effects.feedback(high_rpm, &profile, now).output(false);
 
         profile.enable_grip_redline_haptics = false;
@@ -418,10 +665,13 @@ mod tests {
 
         packet[16..20].copy_from_slice(&6_400.0_f32.to_le_bytes());
         let low_rpm = decode(&packet).unwrap().unwrap();
-        effects.update(low_rpm, now);
+        effects.update(low_rpm, now, profile.road_tuning);
         let regular = effects.feedback(low_rpm, &profile, now).output(false);
         profile.enable_grip_redline_haptics = true;
-        assert_eq!(effects.feedback(low_rpm, &profile, now).output(false), regular);
+        assert_eq!(
+            effects.feedback(low_rpm, &profile, now).output(false),
+            regular
+        );
     }
 
     #[test]
@@ -431,6 +681,7 @@ mod tests {
             road_haptics_intensity: 0.0,
             slip_haptics_intensity: 0.0,
             enable_gear_player_leds: true,
+            transmission_simulation: false,
             ..Profile::default()
         };
         let mut packet = [0; PACKET_BYTES + 1];
@@ -439,18 +690,21 @@ mod tests {
         let now = Instant::now();
         let mut effects = Effects::default();
         let second = decode(&packet).unwrap().unwrap();
-        effects.update(second, now);
+        effects.update(second, now, profile.road_tuning);
         let before = effects.feedback(second, &profile, now).output(false);
         assert_eq!(before[2..4], [0, 0]);
 
         packet[319] = 3;
         let third = decode(&packet).unwrap().unwrap();
-        effects.update(third, now);
+        effects.update(third, now, profile.road_tuning);
         let after = effects.feedback(third, &profile, now).output(false);
         assert!(after[2] > 0 && after[2] == after[3]);
         assert_eq!(after[43], 21);
         profile.enable_grip_gear_shift_haptics = false;
-        assert_eq!(effects.feedback(third, &profile, now).output(false)[2..4], [0, 0]);
+        assert_eq!(
+            effects.feedback(third, &profile, now).output(false)[2..4],
+            [0, 0]
+        );
     }
 
     #[test]

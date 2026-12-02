@@ -30,12 +30,13 @@ target_link_libraries(RustSenseClient PRIVATE Qt6::Widgets "${RUST_LIBRARY}")
 
 if(WIN32)
     target_link_libraries(RustSenseClient PRIVATE
-        ws2_32 userenv bcrypt ntdll advapi32 cfgmgr32 hid setupapi)
+        ws2_32 userenv bcrypt ntdll advapi32 cfgmgr32 hid setupapi ole32 propsys)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(UDEV REQUIRED IMPORTED_TARGET libudev)
+    pkg_check_modules(ALSA REQUIRED IMPORTED_TARGET alsa)
     find_package(Threads REQUIRED)
-    target_link_libraries(RustSenseClient PRIVATE PkgConfig::UDEV Threads::Threads ${CMAKE_DL_LIBS} m)
+    target_link_libraries(RustSenseClient PRIVATE PkgConfig::UDEV PkgConfig::ALSA Threads::Threads ${CMAKE_DL_LIBS} m)
 endif()
 
 install(TARGETS RustSenseClient RUNTIME DESTINATION bin)

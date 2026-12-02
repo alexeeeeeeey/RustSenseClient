@@ -11,6 +11,7 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QDoubleSpinBox>
 #include <QEnterEvent>
 #include <QEventLoop>
 #include <QHoverEvent>
@@ -43,10 +44,14 @@ QJsonObject defaults()
     return {
         {"profile", QJsonObject{{"enable_body_haptics", true}, {"body_haptics_intensity", 1.0},
                                  {"enable_engine_haptics", true}, {"engine_haptics_intensity", 0.8},
+                                 {"engine_haptics_simulation", false},
+                                 {"engine_haptics_frequency_scale", 100},
                                  {"engine_haptics_max_hz", 55}, {"enable_grip_redline_haptics", true},
                                  {"redline_haptics_intensity", 1.6}, {"redline_haptics_hz", 67},
                                  {"enable_road_haptics", true}, {"road_haptics_intensity", 1.6},
+                                 {"road_haptics_simulation", false},
                                  {"road_haptics_max_hz", 90}, {"enable_slip_haptics", true},
+                                 {"tire_simulation", false}, {"transmission_simulation", false},
                                  {"slip_haptics_intensity", 1.0}, {"slip_haptics_hz", 82},
                                  {"enable_grip_gear_shift_haptics", true}, {"gear_shift_haptics_intensity", 0.84},
                                  {"gear_shift_haptics_hz", 53},
@@ -88,7 +93,11 @@ void checkRestoreDefaults()
           "Restore the saved address with the Forza listener off");
     check(normalizeForzaSettings(forza, defaults()) == forza
           && effects.value("engine_haptics_intensity").toDouble() == 0.9
-          && effects.value("gear_shift_haptics_intensity").toDouble() == 0.9,
+          && effects.value("gear_shift_haptics_intensity").toDouble() == 0.9
+          && effects.value("engine_haptics_simulation").toBool()
+          && effects.value("road_haptics_simulation").toBool()
+          && effects.value("tire_simulation").toBool()
+          && effects.value("transmission_simulation").toBool(),
           "Restore a complete, valid Forza profile with the captured tuning");
 
     const auto output = restored.value("output").toObject();
@@ -190,13 +199,15 @@ void checkPage(const QTemporaryDir &directory)
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, directory.path());
     bool listening = false;
     QJsonObject configured;
+    QJsonObject liveEffects;
     QString previewed;
     QJsonObject previewSettings;
-    ForzaPage page(defaults(), [&](bool enabled, const QJsonObject &network, const QJsonObject &) {
+    ForzaPage page(defaults(), [&](bool enabled, const QJsonObject &network, const QJsonObject &effects) {
         if (network.value("udp_host").toString() == "invalid")
             return QString("Invalid host");
         listening = enabled;
         configured = network;
+        liveEffects = effects;
         return QString{};
     }, [&](const QString &effect, const QJsonObject &values) {
         previewed = effect;
@@ -217,7 +228,7 @@ void checkPage(const QTemporaryDir &directory)
     const auto icons = page.findChildren<QLabel *>("forzaHelpIcon");
     check(toggle->cursor().shape() == Qt::PointingHandCursor && host->cursor().shape() == Qt::IBeamCursor,
           "Use action and text cursors for the corresponding Forza controls");
-    check(icons.size() == 23, "Show one help icon for each effect setting");
+    check(icons.size() == 28, "Show one help icon for each effect setting");
     for (const auto *icon : icons)
         check(!icon->toolTip().isEmpty() && !icon->accessibleDescription().isEmpty()
               && icon->cursor().shape() == Qt::WhatsThisCursor, "Indicate and explain each setting on hover");
@@ -232,6 +243,9 @@ void checkPage(const QTemporaryDir &directory)
         roadRanges += range->text() == QStringLiteral("40–120 Hz");
     }
     check(roadRanges == 1, "Show the higher minimum for speed-dependent road vibration");
+    const auto *percentRange = page.findChild<QLabel *>("forzaPercentRange");
+    check(percentRange && percentRange->text() == QStringLiteral("40–100 %"),
+          "Show the engine simulation scale range in percent");
 
     const auto sliders = page.findChildren<QSlider *>();
     check(sliders.size() == 9, "Use sliders for short ranges");
@@ -273,6 +287,23 @@ void checkPage(const QTemporaryDir &directory)
     check(previewed == "engine" && previewSettings.value("engine_haptics_max_hz").toInt() == 55
           && previewSettings.value("engine_haptics_intensity").toDouble() == 1.1 && !listening,
           "Preview the current frequency and slider value even with the telemetry listener off");
+    QCheckBox *simulation = nullptr;
+    QCheckBox *surface = nullptr;
+    for (auto *option : page.findChildren<QCheckBox *>()) {
+        if (option->accessibleName() == "Simulation")
+            simulation = option;
+        if (option->accessibleName() == "Surface simulation")
+            surface = option;
+    }
+    check(simulation && !simulation->isChecked(), "Default to the existing engine vibration mode");
+    QDoubleSpinBox *engineScale = nullptr;
+    for (auto *editor : page.findChildren<QDoubleSpinBox *>()) {
+        if (editor->accessibleName() == "Simulation frequency scale (%)")
+            engineScale = editor;
+    }
+    check(engineScale && engineScale->value() == 100 && engineScale->minimum() == 40,
+          "Keep the original engine frequencies by default");
+    check(surface && !surface->isChecked(), "Default to the existing road vibration mode");
     auto *icon = icons.first();
     const auto center = icon->rect().center();
     QEnterEvent hover(center, icon->mapTo(&page, center), icon->mapToGlobal(center));
@@ -329,6 +360,14 @@ void checkPage(const QTemporaryDir &directory)
     page.updateStatus(true, {});
     toggle->setChecked(true);
     check(listening, "Enable the listener with the saved address");
+    simulation->click();
+    surface->click();
+    engineScale->setValue(75);
+    check(listening && liveEffects.value("engine_haptics_simulation").toBool()
+          && liveEffects.value("road_haptics_simulation").toBool()
+          && liveEffects.value("engine_haptics_frequency_scale").toInt() == 75
+          && page.snapshot().value("effects").toObject() == liveEffects,
+          "Apply simulation to the active listener and capture it in the profile");
     port->setValue(5311);
     check(listening && configured.value("udp_port").toInt() == 5311, "Apply a port edit to the active listener");
     host->setText("invalid");
@@ -341,7 +380,10 @@ void checkPage(const QTemporaryDir &directory)
     check(page.loadSnapshot({}) && !listening && !toggle->isChecked() && port->value() == 5310,
           "Restore listener and connection defaults");
     check(page.loadSnapshot(modified) && listening && toggle->isChecked()
-          && host->text() == "::1" && port->value() == 5311, "Reload the saved snapshot");
+          && host->text() == "::1" && port->value() == 5311
+          && liveEffects.value("road_haptics_simulation").toBool()
+          && liveEffects.value("engine_haptics_frequency_scale").toInt() == 75
+          && liveEffects.value("engine_haptics_simulation").toBool(), "Reload the saved snapshot");
     auto invalid = modified;
     invalid.insert("network", QJsonObject{{"udp_host", "invalid"}});
     check(!page.loadSnapshot(invalid) && page.snapshot() == modified && host->text() == "::1",
