@@ -99,6 +99,8 @@ sudo modprobe vhci_hcd
 
 ## Проверки
 
+GitHub Actions собирает Windows x64 при push и pull request, проверяет форматирование Rust и запускает Clippy. В артефакте `RustSenseClient-windows-x64` находятся клиент и библиотеки Qt. Драйверы устанавливаются отдельно. Чтобы включить тесты Rust и Qt, выберите **Actions → Windows → Run workflow → Run Rust and Qt tests**.
+
 ```sh
 cargo test --locked
 sudo modprobe vhci_hcd
