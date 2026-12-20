@@ -69,6 +69,9 @@ void Window::buildProfiles(QStackedWidget *pages)
     deleteProfileButton = new DashboardButton("Delete…");
     actions->addWidget(renameProfileButton);
     actions->addStretch();
+    auto *report = new DashboardButton("Export diagnostics…");
+    actions->addWidget(report);
+    connect(report, &QPushButton::clicked, this, &Window::exportDiagnostics);
     actions->addWidget(deleteProfileButton);
     order->addLayout(actions);
     layout->addWidget(order->parentWidget(), 1);

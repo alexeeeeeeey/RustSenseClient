@@ -97,6 +97,7 @@ private:
     void buildInput(QStackedWidget *pages);
     QWidget *buildProfileHeader();
     void buildProfiles(QStackedWidget *pages);
+    void exportDiagnostics();
     QJsonObject profileSnapshot() const;
     bool applyProfile(const QJsonObject &values);
     void initializeProfiles(bool useSavedProfiles);

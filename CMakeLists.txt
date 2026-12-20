@@ -20,6 +20,7 @@ qt_add_executable(RustSenseClient WIN32
     qt/controls.cpp
     qt/profiles.cpp
     qt/physical_input.cpp
+    qt/diagnostics.cpp
     qt/forza_page.cpp
     qt/forza_preferences.cpp
     qt/profile_store.cpp
