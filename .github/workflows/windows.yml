@@ -28,14 +28,14 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo clippy --locked
       - name: Configure
-        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=${{ inputs.tests && 'ON' || 'OFF' }}
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=${{ (inputs.tests || startsWith(github.ref, 'refs/tags/v')) && 'ON' || 'OFF' }}
       - name: Build
         run: cmake --build build --config Release --parallel 2
       - name: Rust tests
-        if: inputs.tests
+        if: inputs.tests || startsWith(github.ref, 'refs/tags/v')
         run: cargo test --locked
       - name: Qt tests
-        if: inputs.tests
+        if: inputs.tests || startsWith(github.ref, 'refs/tags/v')
         run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
       - name: Package
         run: |
@@ -47,3 +47,40 @@ jobs:
           name: RustSenseClient-windows-x64
           path: dist/
           if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: RustSenseClient-windows-x64
+          path: dist
+      - name: Publish Windows release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$tag" = "v$(cargo metadata --locked --no-deps --format-version 1 | jq -r .packages[0].version)"
+          test -s dist/RustSenseClient.exe
+          test -s dist/platforms/qwindows.dll
+          archive="RustSenseClient-$tag-windows-x64.zip"
+          (cd dist && zip -qr "../$archive" .)
+          previous=$(gh release view --json tagName --jq .tagName 2>/dev/null || true)
+          {
+            echo 'Download the Windows x64 ZIP, extract it and run `RustSenseClient.exe`.'
+            echo
+            echo 'Virtual controller support requires [usbip-win2](https://github.com/vadimgrn/usbip-win2). Install [HidHide](https://github.com/nefarius/HidHide) to hide physical input.'
+            echo
+            echo '### Changes'
+            git log --no-merges --format='- %s (%h)' "${previous:+$previous..}HEAD"
+          } > notes.md
+          gh release create "$tag" "$archive" --verify-tag --title "RustSense Client $tag" --notes-file notes.md

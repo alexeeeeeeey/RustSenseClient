@@ -51,6 +51,8 @@
 
 ## Windows
 
+Готовая сборка доступна в [GitHub Releases](https://github.com/alexeeeeeeey/RustSenseClient/releases/latest). Распакуйте архив Windows x64 целиком и запустите `RustSenseClient.exe`.
+
 Понадобятся Rust MSVC, Visual Studio Build Tools с Desktop development with C++, CMake и Qt 6 для MSVC 64-bit.
 
 ```powershell
@@ -100,6 +102,8 @@ sudo modprobe vhci_hcd
 ## Проверки
 
 GitHub Actions собирает Windows x64 при push и pull request, проверяет форматирование Rust и запускает Clippy. В артефакте `RustSenseClient-windows-x64` находятся клиент и библиотеки Qt. Драйверы устанавливаются отдельно. Чтобы включить тесты Rust и Qt, выберите **Actions → Windows → Run workflow → Run Rust and Qt tests**.
+
+При отправке тега вида `v1.0.0` GitHub Actions автоматически запускает тесты Rust и Qt. После успешной сборки и проверок публикуется ZIP для Windows x64 со списком изменений в GitHub Releases. Версия тега должна совпадать с версией пакета в `Cargo.toml`.
 
 ```sh
 cargo test --locked
