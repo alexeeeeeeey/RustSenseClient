@@ -11,7 +11,7 @@ struct Profile {
 };
 
 struct ProfileStore {
-    static QJsonObject restoreDefaults();
+    static QJsonObject restoreDefaults(const QJsonObject &forza);
 
     QString directory;
     QList<Profile> profiles;

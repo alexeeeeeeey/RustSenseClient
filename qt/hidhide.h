@@ -19,6 +19,16 @@ struct CommandResult {
 
 enum class Visibility { Visible, Hidden, AppSpecific, Unknown };
 
+inline bool listed(const QString &snapshot, const QString &device)
+{
+    const auto rule = QString("--dev-hide \"%1\"").arg(device);
+    for (const auto &line : snapshot.split('\n')) {
+        if (line.trimmed().compare(rule, Qt::CaseInsensitive) == 0)
+            return true;
+    }
+    return false;
+}
+
 inline Visibility visibility(const QString &snapshot, const QString &device)
 {
     const auto lines = snapshot.split('\n');
@@ -26,8 +36,6 @@ inline Visibility visibility(const QString &snapshot, const QString &device)
     bool cloakKnown = false;
     bool inverse = false;
     bool modeKnown = false;
-    bool listed = false;
-    const auto rule = QString("--dev-hide \"%1\"").arg(device);
     for (const auto &line : lines) {
         const auto command = line.trimmed();
         if (command == "--cloak-on" || command == "--cloak-off") {
@@ -36,13 +44,11 @@ inline Visibility visibility(const QString &snapshot, const QString &device)
         } else if (command == "--inv-on" || command == "--inv-off") {
             modeKnown = true;
             inverse = command == "--inv-on";
-        } else if (command.compare(rule, Qt::CaseInsensitive) == 0) {
-            listed = true;
         }
     }
     if (!cloakKnown || device.isEmpty())
         return Visibility::Unknown;
-    if (!cloaking || !listed)
+    if (!cloaking || !listed(snapshot, device))
         return Visibility::Visible;
     if (!modeKnown)
         return Visibility::Unknown;

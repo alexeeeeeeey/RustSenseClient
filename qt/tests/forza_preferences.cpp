@@ -84,21 +84,14 @@ void checkSavedSettings()
 
 void checkRestoreDefaults()
 {
-    const auto restored = ProfileStore::restoreDefaults();
-    const auto forza = restored.value("forza").toObject();
-    const auto network = forza.value("network").toObject();
-    const auto effects = forza.value("effects").toObject();
-    check(!forza.value("listen").toBool() && network.value("udp_host").toString() == "127.0.0.1"
-          && network.value("udp_port").toInt() == 20777,
-          "Restore the saved address with the Forza listener off");
-    check(normalizeForzaSettings(forza, defaults()) == forza
-          && effects.value("engine_haptics_intensity").toDouble() == 0.9
-          && effects.value("gear_shift_haptics_intensity").toDouble() == 0.9
-          && effects.value("engine_haptics_simulation").toBool()
-          && effects.value("road_haptics_simulation").toBool()
-          && effects.value("tire_simulation").toBool()
-          && effects.value("transmission_simulation").toBool(),
-          "Restore a complete, valid Forza profile with the captured tuning");
+    const auto initial = normalizeForzaSettings({}, defaults());
+    const auto restored = ProfileStore::restoreDefaults(initial);
+    check(restored.value("forza").toObject() == initial, "Reset uses backend defaults");
+    auto custom = defaults();
+    custom.insert("network", QJsonObject{{"udp_port", 5312}});
+    const auto changed = normalizeForzaSettings({}, custom);
+    check(ProfileStore::restoreDefaults(changed).value("forza").toObject() == changed,
+          "Reset follows changes to backend network defaults");
 
     const auto output = restored.value("output").toObject();
     check(output == QJsonObject{{"color", QJsonArray{255, 0, 251}}, {"player_leds", 0},
@@ -482,6 +475,9 @@ int main(int argc, char **argv)
 #ifdef Q_OS_WIN
     const QString device = R"(HID\VID_054C&PID_0CE6\EXAMPLE)";
     const QString rule = QString("\r\n--dev-hide \"%1\"").arg(device.toLower());
+    check(hidhide::listed(rule, device) && !hidhide::listed(rule, device + "2")
+          && !hidhide::listed(QString("--app-reg \"%1\"").arg(device), device),
+          "Recovery matches only the exact device rule regardless of case");
     check(hidhide::visibility("--cloak-on\r\n--inv-off" + rule, device) == hidhide::Visibility::Hidden,
           "Report a device hidden with cloaking enabled");
     check(hidhide::visibility("--cloak-off\r\n--inv-off" + rule, device) == hidhide::Visibility::Visible,

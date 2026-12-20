@@ -7,43 +7,8 @@
 #include <QJsonDocument>
 #include <QSaveFile>
 
-QJsonObject ProfileStore::restoreDefaults()
+QJsonObject ProfileStore::restoreDefaults(const QJsonObject &forza)
 {
-    const QJsonObject effects{
-        {"enable_body_haptics", true},
-        {"body_haptics_intensity", 0.6},
-        {"enable_engine_haptics", true},
-        {"engine_haptics_simulation", true},
-        {"engine_haptics_frequency_scale", 100},
-        {"engine_haptics_intensity", 0.9},
-        {"engine_haptics_max_hz", 55},
-        {"enable_grip_redline_haptics", true},
-        {"redline_haptics_intensity", 1.6f},
-        {"redline_haptics_hz", 67},
-        {"enable_road_haptics", true},
-        {"road_haptics_simulation", true},
-        {"road_haptics_intensity", 1.6},
-        {"road_haptics_max_hz", 90},
-        {"enable_slip_haptics", true},
-        {"tire_simulation", true},
-        {"slip_haptics_intensity", 1},
-        {"slip_haptics_hz", 82},
-        {"enable_grip_gear_shift_haptics", true},
-        {"transmission_simulation", true},
-        {"gear_shift_haptics_intensity", 0.9},
-        {"gear_shift_haptics_hz", 53},
-        {"enable_brake_resistance", true},
-        {"brake_max_level", 4},
-        {"enable_tachometer_lightbar", true},
-        {"tachometer_brightness", 1},
-        {"enable_gear_player_leds", false},
-        {"gear_leds_max_gear", 5},
-    };
-    const QJsonObject forza{
-        {"listen", false},
-        {"network", QJsonObject{{"udp_host", "127.0.0.1"}, {"udp_port", 20777}}},
-        {"effects", effects},
-    };
     const QJsonObject output{
         {"color", QJsonArray{255, 0, 251}},
         {"player_leds", 0},

@@ -15,6 +15,11 @@ add_custom_target(rustsense_core
 )
 qt_add_executable(RustSenseClient WIN32
     qt/main.cpp
+    qt/window.cpp
+    qt/controller.cpp
+    qt/controls.cpp
+    qt/profiles.cpp
+    qt/physical_input.cpp
     qt/forza_page.cpp
     qt/forza_preferences.cpp
     qt/profile_store.cpp
